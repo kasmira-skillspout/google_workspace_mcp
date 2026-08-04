@@ -6,6 +6,7 @@ Separated from service_decorator.py to avoid circular imports.
 """
 
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ CHAT_READONLY_SCOPE = "https://www.googleapis.com/auth/chat.messages.readonly"
 CHAT_WRITE_SCOPE = "https://www.googleapis.com/auth/chat.messages"
 CHAT_SPACES_SCOPE = "https://www.googleapis.com/auth/chat.spaces"
 CHAT_SPACES_READONLY_SCOPE = "https://www.googleapis.com/auth/chat.spaces.readonly"
+CHAT_SPACES_CREATE_SCOPE = "https://www.googleapis.com/auth/chat.spaces.create"
 
 # Google Sheets API scopes
 SHEETS_READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
@@ -103,7 +105,9 @@ SCOPE_HIERARCHY = {
     TASKS_SCOPE: {TASKS_READONLY_SCOPE},
     CONTACTS_SCOPE: {CONTACTS_READONLY_SCOPE},
     CHAT_WRITE_SCOPE: {CHAT_READONLY_SCOPE},
-    CHAT_SPACES_SCOPE: {CHAT_SPACES_READONLY_SCOPE},
+    # chat.spaces covers space creation, so users who already granted it satisfy
+    # chat.spaces.create without re-consenting.
+    CHAT_SPACES_SCOPE: {CHAT_SPACES_READONLY_SCOPE, CHAT_SPACES_CREATE_SCOPE},
     FORMS_BODY_SCOPE: {FORMS_BODY_READONLY_SCOPE},
     SCRIPT_PROJECTS_SCOPE: {SCRIPT_PROJECTS_READONLY_SCOPE},
     SCRIPT_DEPLOYMENTS_SCOPE: {SCRIPT_DEPLOYMENTS_READONLY_SCOPE},
@@ -271,6 +275,25 @@ def is_read_only_mode() -> bool:
     return _READ_ONLY_MODE
 
 
+# Chat space management (the create_space tool and its chat.spaces.create scope)
+# is opt-in. It stays off by default so existing deployments never start
+# requesting a new scope, which would invalidate every already-granted consent
+# and force users to reconnect.
+SPACE_MANAGEMENT_ENV_VAR = "WORKSPACE_MCP_ENABLE_SPACE_MANAGEMENT"
+_SPACE_MANAGEMENT_TRUTHY_VALUES = ("1", "true", "yes")
+
+
+def is_space_management_enabled() -> bool:
+    """Check if the opt-in Chat space management capability is enabled.
+
+    Controlled by the WORKSPACE_MCP_ENABLE_SPACE_MANAGEMENT environment
+    variable. Truthy values are "1", "true" and "yes" (case-insensitive).
+    Defaults to off.
+    """
+    value = os.getenv(SPACE_MANAGEMENT_ENV_VAR, "").strip().lower()
+    return value in _SPACE_MANAGEMENT_TRUTHY_VALUES
+
+
 def get_all_read_only_scopes() -> list[str]:
     """Get all possible read-only scopes across all tools."""
     all_scopes = set(BASE_SCOPES)
@@ -335,9 +358,20 @@ def get_scopes_for_tools(enabled_tools=None):
     mode_str = "read-only" if _READ_ONLY_MODE else "full"
 
     # Add scopes for each enabled tool
+    enabled_tools = list(enabled_tools)
     for tool in enabled_tools:
         if tool in scope_map:
             scopes.extend(scope_map[tool])
+
+    # Opt-in only: chat.spaces.create is requested exclusively when space
+    # management is enabled, so default deployments keep their existing consent.
+    # Skipped in read-only mode, where the create_space tool is filtered out.
+    if (
+        not _READ_ONLY_MODE
+        and "chat" in enabled_tools
+        and is_space_management_enabled()
+    ):
+        scopes.append(CHAT_SPACES_CREATE_SCOPE)
 
     logger.debug(
         f"Generated {mode_str} scopes for tools {list(enabled_tools)}: {len(set(scopes))} unique scopes"

@@ -273,6 +273,7 @@ uv run main.py --transport streamable-http --tools gmail drive calendar
 | `FASTMCP_SERVER_AUTH_GOOGLE_JWT_SIGNING_KEY` | | Custom encryption key for OAuth proxy storage; required for public OAuth 2.1 clients when `GOOGLE_OAUTH_CLIENT_SECRET` is omitted |
 | `WORKSPACE_MCP_ALLOWED_CLIENT_REDIRECT_URIS` | | Comma-separated allowlist of redirect URIs that dynamically-registered OAuth clients may use. Default is unset (any URI permitted, per DCR). Supports FastMCP's glob patterns (`*`, `*.example.com`) |
 | `WORKSPACE_MCP_ALLOWED_EMAILS` | | Comma-separated allowlist of Google account emails permitted to complete the OAuth callback (case-insensitive exact match). Unauthorized accounts are rejected with `PermissionError` before any credential is stored. Default is unset (any verified Google account permitted). |
+| `WORKSPACE_MCP_ENABLE_SPACE_MANAGEMENT` | | `1`/`true`/`yes` to enable Google Chat space management (registers the `create_space` tool and requests the `chat.spaces.create` scope). Default is off, so existing deployments never request the extra scope and never force users to re-consent. |
 | **🗄️ Credential Store** | | |
 | `WORKSPACE_MCP_CREDENTIAL_STORE_BACKEND` | | `local_directory` (default) or `gcs` — see [credential store system](#credential-store-system) |
 | `WORKSPACE_MCP_CREDENTIALS_DIR` | | Directory for the `local_directory` backend |

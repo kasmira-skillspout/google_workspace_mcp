@@ -52,6 +52,24 @@ Sends a message to a Google Chat space. Can reply to existing threads.
 
 ---
 
+## Space Management (opt-in)
+
+These tools are only registered when the server runs with `WORKSPACE_MCP_ENABLE_SPACE_MANAGEMENT=1`. Without that environment variable they do not exist and the `chat.spaces.create` scope is not requested.
+
+### create_space
+Creates a Chat space. When `member_emails` is supplied, the space and its initial memberships are created in one `spaces.setup` call.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| display_name | string | yes | | Used when `space_type` is `SPACE` |
+| description | any | no | | Shown in the space details |
+| member_emails | any | no | | List of member email addresses added on creation |
+| space_type | string | no | SPACE | `SPACE` (named) or `GROUP_CHAT` (requires `member_emails`) |
+| external_user_allowed | boolean | no | false | Allow members outside the organization; creation-time only |
+
+---
+
 ## Reactions & Attachments
 
 ### create_reaction

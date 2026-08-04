@@ -102,6 +102,9 @@ chat:
     - get_messages
     - search_messages
     - create_reaction
+    # Only registered when WORKSPACE_MCP_ENABLE_SPACE_MANAGEMENT is set, so the
+    # env gate stays the single switch regardless of the configured tier.
+    - create_space
   extended:
     - list_spaces
     - download_chat_attachment

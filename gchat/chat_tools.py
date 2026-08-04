@@ -16,6 +16,7 @@ from googleapiclient.errors import HttpError
 from mcp.types import ToolAnnotations
 
 # Auth & server utilities
+from auth.scopes import is_space_management_enabled
 from auth.service_decorator import require_google_service, require_multiple_services
 from core.server import server
 from core.utils import TransientNetworkError, handle_http_errors
@@ -740,3 +741,111 @@ async def download_chat_attachment(
         f"[download_chat_attachment] Saved {size_kb:.1f} KB attachment to {result.path}"
     )
     return "\n".join(result_lines)
+
+
+# Space management is opt-in via WORKSPACE_MCP_ENABLE_SPACE_MANAGEMENT. When the
+# gate is off nothing below is registered and no extra OAuth scope is requested,
+# so existing deployments are completely unaffected.
+if is_space_management_enabled():
+
+    @server.tool(
+        title="Create Space",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
+    @require_google_service("chat", "chat_spaces_create")
+    @handle_http_errors("create_space", service_type="chat")
+    async def create_space(
+        service,
+        user_google_email: str,
+        display_name: str,
+        description: Optional[str] = None,
+        member_emails: Optional[List[str]] = None,
+        space_type: str = "SPACE",
+        external_user_allowed: bool = False,
+    ) -> str:
+        """
+        Creates a Google Chat space, optionally adding initial members.
+
+        Args:
+            display_name: Name shown for the space (used when space_type is "SPACE").
+            description: Optional description shown in the space details.
+            member_emails: Optional list of member email addresses to add on creation.
+                           When provided, the space and its initial memberships are
+                           created in a single spaces.setup call.
+            space_type: "SPACE" for a named space (default), or "GROUP_CHAT" for an
+                        unnamed group chat (requires member_emails).
+            external_user_allowed: Allow members from outside the Workspace
+                                   organization. Can only be set at creation time.
+
+        Returns:
+            str: Confirmation with the new space resource name, display name and URL.
+        """
+        logger.info(
+            f"[create_space] Email: '{user_google_email}', Name: '{display_name}', Type: '{space_type}'"
+        )
+
+        normalized_type = (space_type or "SPACE").strip().upper()
+        if normalized_type not in ("SPACE", "GROUP_CHAT"):
+            return (
+                f"Invalid space_type '{space_type}'. Supported values are 'SPACE' "
+                "(named space) and 'GROUP_CHAT' (unnamed group chat)."
+            )
+
+        members = [email.strip() for email in (member_emails or []) if email.strip()]
+
+        if normalized_type == "GROUP_CHAT" and not members:
+            return (
+                "space_type 'GROUP_CHAT' requires member_emails, since a group chat "
+                "is created from its initial members."
+            )
+
+        space_body: Dict = {"spaceType": normalized_type}
+        if normalized_type == "SPACE":
+            space_body["displayName"] = display_name
+        if description:
+            space_body["spaceDetails"] = {"description": description}
+        if external_user_allowed:
+            space_body["externalUserAllowed"] = True
+
+        if members:
+            # spaces.setup creates the space AND its initial memberships in one
+            # call, so chat.spaces.create alone is sufficient — no chat.memberships.
+            setup_body = {
+                "space": space_body,
+                "memberships": [
+                    {"member": {"name": f"users/{email}", "type": "HUMAN"}}
+                    for email in members
+                ],
+            }
+            space = await asyncio.to_thread(
+                service.spaces().setup(body=setup_body).execute
+            )
+        else:
+            space = await asyncio.to_thread(
+                service.spaces().create(body=space_body).execute
+            )
+
+        space_id = space.get("name", "")
+        space_display_name = space.get("displayName") or display_name
+        space_url = space.get("spaceUri") or (
+            f"https://chat.google.com/room/{space_id.split('/', 1)[-1]}"
+            if space_id
+            else ""
+        )
+
+        output = [
+            f"Created Chat space '{space_display_name}' (type: {normalized_type}) for {user_google_email}.",
+            f"Space ID: {space_id}",
+        ]
+        if space_url:
+            output.append(f"URL: {space_url}")
+        if members:
+            output.append(f"Initial members: {', '.join(members)}")
+
+        logger.info(f"Successfully created Chat space '{space_id}'")
+        return "\n".join(output)
