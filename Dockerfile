@@ -40,6 +40,14 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 ENV TOOL_TIER=""
 ENV TOOLS=""
 
+# Memory on small instances (512 MiB): glibc gives every worker thread its own
+# malloc arena, and asyncio.to_thread fans Google API calls out over many
+# threads, so freed memory fragments across arenas and RSS ratchets upward.
+# Two arenas is the usual cap for threaded Python services.
+ENV MALLOC_ARENA_MAX=2
+
 # Use entrypoint for the base command and CMD for args
 ENTRYPOINT ["/bin/sh", "-c"]
-CMD ["uv run main.py --transport streamable-http ${TOOL_TIER:+--tool-tier \"$TOOL_TIER\"} ${TOOLS:+--tools $TOOLS}"]
+# --no-sync: run the venv built above. Plain `uv run` re-syncs on every boot
+# (installs the dev group, rebuilds the project), which slows OOM restarts.
+CMD ["uv run --no-sync main.py --transport streamable-http ${TOOL_TIER:+--tool-tier \"$TOOL_TIER\"} ${TOOLS:+--tools $TOOLS}"]

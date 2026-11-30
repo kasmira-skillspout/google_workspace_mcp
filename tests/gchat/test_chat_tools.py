@@ -707,3 +707,120 @@ async def test_download_returns_error_on_failure():
 
     assert "Failed to download" in result
     assert "connection refused" in result
+
+
+# ---------------------------------------------------------------------------
+# search_messages: process-wide cap on concurrent calls (OOM guard)
+# ---------------------------------------------------------------------------
+
+
+async def _max_parallel_search_calls(monkeypatch, n_calls):
+    import gchat.chat_tools as chat_tools
+
+    state = {"current": 0, "max": 0}
+
+    async def fake_impl(*args, **kwargs):
+        state["current"] += 1
+        state["max"] = max(state["max"], state["current"])
+        await asyncio.sleep(0.02)
+        state["current"] -= 1
+        return "ok"
+
+    monkeypatch.setattr(chat_tools, "_search_messages_impl", fake_impl)
+    monkeypatch.setattr(
+        chat_tools, "_search_call_semaphores", __import__("weakref").WeakKeyDictionary()
+    )
+
+    results = await asyncio.gather(
+        *(
+            _unwrap(chat_tools.search_messages)(
+                chat_service=Mock(),
+                people_service=Mock(),
+                user_google_email="test@example.com",
+                query=f"q{i}",
+            )
+            for i in range(n_calls)
+        )
+    )
+    assert results == ["ok"] * n_calls
+    return state["max"]
+
+
+@pytest.mark.asyncio
+async def test_search_messages_caps_concurrent_calls_by_default(monkeypatch):
+    """A burst of parallel searches (the pattern before every OOM) must queue."""
+    from gchat.chat_tools import _SEARCH_MESSAGES_DEFAULT_MAX_CONCURRENT_CALLS
+
+    monkeypatch.delenv("WORKSPACE_MCP_SEARCH_MAX_CONCURRENT", raising=False)
+    peak = await _max_parallel_search_calls(monkeypatch, n_calls=10)
+    assert peak == _SEARCH_MESSAGES_DEFAULT_MAX_CONCURRENT_CALLS
+
+
+@pytest.mark.asyncio
+async def test_search_messages_concurrency_cap_is_configurable(monkeypatch):
+    monkeypatch.setenv("WORKSPACE_MCP_SEARCH_MAX_CONCURRENT", "1")
+    assert await _max_parallel_search_calls(monkeypatch, n_calls=5) == 1
+    monkeypatch.setenv("WORKSPACE_MCP_SEARCH_MAX_CONCURRENT", "not-a-number")
+    from gchat.chat_tools import _search_messages_max_concurrent_calls
+
+    assert _search_messages_max_concurrent_calls() == 2
+
+
+@pytest.mark.asyncio
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_search_messages_passes_arguments_through_cap(mock_resolve):
+    """The wrapper must forward every argument to the implementation."""
+    mock_resolve.return_value = "Test User"
+    from gchat.chat_tools import search_messages
+
+    chat_service = Mock()
+    chat_service.spaces().messages().list().execute.return_value = {
+        "messages": [_make_message(text="needle here")]
+    }
+    result = await _unwrap(search_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        query="needle",
+        space_id="spaces/S",
+        page_size=7,
+        time_filter='createTime > "2026-11-01T00:00:00Z"',
+    )
+    assert "Found 1 messages" in result
+    kwargs = chat_service.spaces().messages().list.call_args.kwargs
+    assert kwargs["parent"] == "spaces/S"
+    assert kwargs["pageSize"] == 7
+    assert kwargs["filter"] == 'createTime > "2026-11-01T00:00:00Z"'
+
+
+@pytest.mark.asyncio
+@patch("gchat.chat_tools._resolve_sender", new_callable=AsyncMock)
+async def test_search_messages_builds_messages_resource_once(mock_resolve, monkeypatch):
+    """spaces().messages() costs ~20 MB in googleapiclient; build it once per call,
+    not once per space (the per-space rebuild was the OOM-burst multiplier)."""
+    mock_resolve.return_value = "Test User"
+    import gchat.chat_tools as chat_tools
+
+    collections = []
+    monkeypatch.setattr(chat_tools.gc, "collect", lambda *a: collections.append(a))
+
+    spaces = [{"name": f"spaces/S{i}", "displayName": f"Space {i}"} for i in range(6)]
+    chat_service = Mock()
+    chat_service.spaces().list().execute.return_value = {"spaces": spaces}
+    chat_service.spaces().messages().list().execute.return_value = {
+        "messages": [_make_message(text="needle")]
+    }
+    spaces_resource = chat_service.spaces.return_value
+    spaces_resource.messages.reset_mock()
+
+    result = await _unwrap(chat_tools.search_messages)(
+        chat_service=chat_service,
+        people_service=Mock(),
+        user_google_email="test@example.com",
+        query="needle",
+        max_spaces=len(spaces),
+    )
+
+    assert "Found 6 messages" in result
+    assert spaces_resource.messages.call_count == 1
+    assert len(collections) == 1

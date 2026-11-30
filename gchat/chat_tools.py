@@ -7,7 +7,10 @@ This module provides MCP tools for interacting with Google Chat API.
 import base64
 import logging
 import asyncio
+import gc
+import os
 import ssl
+import weakref
 from typing import Dict, List, Optional
 
 import httpx
@@ -29,6 +32,42 @@ _sender_name_cache: Dict[str, str] = {}
 _SEARCH_MESSAGES_MAX_CONCURRENT_SPACE_FETCHES = 1
 _SEARCH_MESSAGES_SSL_RETRIES = 3
 _SEARCH_MESSAGES_RETRY_BASE_DELAY_SECONDS = 1
+
+# Process-wide cap on search_messages calls running at once. Agents fire 4-10
+# searches in parallel; each one lists up to 100 spaces, pulls messages from up
+# to `max_spaces` of them and resolves senders, all through fresh discovery
+# clients and worker threads. On the 512 MiB hosted instance every OOM kill
+# (11/23-11/26) landed seconds after such a burst. Extra calls queue instead of
+# stacking their working sets. Tunable via WORKSPACE_MCP_SEARCH_MAX_CONCURRENT.
+_SEARCH_MAX_CONCURRENT_ENV = "WORKSPACE_MCP_SEARCH_MAX_CONCURRENT"
+_SEARCH_MESSAGES_DEFAULT_MAX_CONCURRENT_CALLS = 2
+_search_call_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _search_messages_max_concurrent_calls() -> int:
+    raw = os.getenv(_SEARCH_MAX_CONCURRENT_ENV, "").strip()
+    if not raw:
+        return _SEARCH_MESSAGES_DEFAULT_MAX_CONCURRENT_CALLS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid %s=%r; using %s",
+            _SEARCH_MAX_CONCURRENT_ENV,
+            raw,
+            _SEARCH_MESSAGES_DEFAULT_MAX_CONCURRENT_CALLS,
+        )
+        return _SEARCH_MESSAGES_DEFAULT_MAX_CONCURRENT_CALLS
+
+
+def _get_search_call_semaphore() -> asyncio.Semaphore:
+    """Return the search_messages call semaphore for the running event loop."""
+    loop = asyncio.get_running_loop()
+    semaphore = _search_call_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(_search_messages_max_concurrent_calls())
+        _search_call_semaphores[loop] = semaphore
+    return semaphore
 
 
 def _cache_sender(user_id: str, name: str) -> None:
@@ -415,6 +454,36 @@ async def search_messages(
     Returns:
         str: A formatted list of messages matching the search criteria.
     """
+    async with _get_search_call_semaphore():
+        try:
+            return await _search_messages_impl(
+                chat_service,
+                people_service,
+                user_google_email,
+                query=query,
+                space_id=space_id,
+                page_size=page_size,
+                time_filter=time_filter,
+                max_spaces=max_spaces,
+            )
+        finally:
+            # The discovery Resource objects built for this call sit in
+            # reference cycles; without a collection they linger in gen2 for
+            # a long time on a large heap. Free them before the next queued
+            # search starts so a burst does not stack ~25 MB per call.
+            gc.collect()
+
+
+async def _search_messages_impl(
+    chat_service,
+    people_service,
+    user_google_email: str,
+    query: Optional[str],
+    space_id: Optional[str],
+    page_size: int,
+    time_filter: Optional[str],
+    max_spaces: int,
+) -> str:
     logger.info(
         f"[search_messages] Email={user_google_email}, Query='{query}', TimeFilter='{time_filter}'"
     )
@@ -433,13 +502,21 @@ async def search_messages(
         search_terms.append(time_filter)
     search_desc = " and ".join(search_terms) if search_terms else "all messages"
 
+    # Build the nested messages resource ONCE per call. googleapiclient builds
+    # chat_service.spaces().messages() from the Chat discovery document on
+    # every access (~20 MB of method/schema objects, held in reference cycles
+    # until the cyclic GC runs). Doing it per space and per retry, as this
+    # function used to, allocated ~300 MB per cross-space search and pushed
+    # the 512 MiB instance over its limit during parallel searches.
+    messages_api = chat_service.spaces().messages()
+
     # If specific space provided, search within that space
     if space_id:
         list_params = {"parent": space_id, "pageSize": page_size}
         if filter_str:
             list_params["filter"] = filter_str
         response = await _execute_chat_request(
-            lambda: chat_service.spaces().messages().list(**list_params),
+            lambda: messages_api.list(**list_params),
             request_label=f"fetching messages for {space_id}",
             retries=_SEARCH_MESSAGES_SSL_RETRIES,
         )
@@ -464,7 +541,7 @@ async def search_messages(
                 if filter_str:
                     list_params["filter"] = filter_str
                 response = await _execute_chat_request(
-                    lambda: chat_service.spaces().messages().list(**list_params),
+                    lambda: messages_api.list(**list_params),
                     request_label=f"fetching messages for {space.get('name')}",
                     retries=_SEARCH_MESSAGES_SSL_RETRIES,
                     semaphore=fetch_semaphore,

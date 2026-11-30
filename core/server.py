@@ -27,6 +27,7 @@ from auth.oauth_responses import (
     create_server_error_response,
 )
 from auth.scopes import PROTOCOL_AUTH_SCOPES, SCOPES, get_current_scopes  # noqa
+from core.session_idle import install_session_idle_timeout
 from core.config import (
     USER_GOOGLE_EMAIL,
     get_transport_mode,
@@ -50,6 +51,10 @@ _auth_provider: Optional[GoogleProvider] = None
 _legacy_callback_registered = False
 
 session_middleware = Middleware(MCPSessionMiddleware)
+
+# Reap abandoned streamable-HTTP sessions (FastMCP never sets an idle timeout,
+# so sessions clients don't DELETE otherwise live for the whole process).
+install_session_idle_timeout()
 
 
 # Schemes whose origins are trusted by the scheme alone. The Origin header is a
